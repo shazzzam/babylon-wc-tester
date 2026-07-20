@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Babylon WalletConnect Amino Tester (cosmos:bbn-1)</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px; font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+    background: #0b0d12; color: #e6e8ee;
+  }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  .sub { color: #8b93a7; margin: 0 0 20px; font-size: 12px; }
+  .wrap { max-width: 860px; margin: 0 auto; }
+  .card { background: #12151d; border: 1px solid #232838; border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: #8b93a7; margin: 0 0 12px; }
+  label { display: block; font-size: 12px; color: #8b93a7; margin: 10px 0 4px; }
+  input[type=text], textarea {
+    width: 100%; background: #0b0d12; border: 1px solid #2b3145; color: #e6e8ee;
+    border-radius: 8px; padding: 9px 11px; font: inherit; font-size: 13px;
+  }
+  textarea { min-height: 168px; resize: vertical; white-space: pre; }
+  button {
+    background: #2f6bff; color: #fff; border: 0; border-radius: 8px; padding: 9px 14px;
+    font: inherit; font-weight: 600; cursor: pointer; margin: 6px 6px 0 0;
+  }
+  button.secondary { background: #2b3145; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .uri { word-break: break-all; background: #0b0d12; border: 1px dashed #2b3145; padding: 10px; border-radius: 8px; font-size: 12px; }
+  #log { background: #06070a; border: 1px solid #232838; border-radius: 8px; padding: 12px; font-size: 12px; white-space: pre-wrap; word-break: break-word; max-height: 340px; overflow: auto; }
+  .ok { color: #46d17a; } .err { color: #ff6b6b; } .warn { color: #f2c14e; } .dim { color: #8b93a7; }
+  .pill { display:inline-block; font-size:11px; padding:2px 8px; border-radius:99px; background:#232838; color:#8b93a7; margin-left:8px; }
+  canvas { background:#fff; border-radius:8px; margin-top:10px; }
+  a { color:#7aa2ff; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Babylon WalletConnect Amino Tester <span class="pill">cosmos:bbn-1</span></h1>
+  <p class="sub">
+    Requests <code>cosmos:bbn-1</code> as an <b>optional</b> namespace (so Ledger Live's WC app shows the
+    approval sheet, not the "chains we don't support" screen). Ledger Live is amino-only:
+    <code>cosmos_signAmino</code> should work, <code>cosmos_signDirect</code> should be rejected with 5101.
+  </p>
+
+  <div class="card">
+    <h2>1 · Init</h2>
+    <label>WalletConnect projectId (from <a href="https://cloud.reown.com" target="_blank" rel="noreferrer">cloud.reown.com</a> — saved locally in your browser)</label>
+    <input id="projectId" type="text" placeholder="paste your reown/walletconnect projectId" autocomplete="off" />
+    <div class="row"><button id="initBtn">Init client</button><span id="initState" class="dim">not initialised</span></div>
+  </div>
+
+  <div class="card">
+    <h2>2 · Connect</h2>
+    <div class="row">
+      <button id="connectBtn" disabled>Connect (amino, optional)</button>
+      <button id="disconnectBtn" class="secondary" disabled>Disconnect</button>
+      <label style="margin:0 0 0 8px;"><input type="checkbox" id="requireDirect" /> require cosmos_signDirect (expect approval to FAIL)</label>
+    </div>
+    <label>Pairing URI — paste this into Ledger Live → WalletConnect</label>
+    <div id="uri" class="uri dim">— connect to generate —</div>
+    <div class="row"><button id="copyBtn" class="secondary" disabled>Copy URI</button></div>
+    <canvas id="qr" width="220" height="220" style="display:none"></canvas>
+  </div>
+
+  <div class="card">
+    <h2>3 · Requests</h2>
+    <div class="row">
+      <button id="getAccountsBtn" disabled>cosmos_getAccounts</button>
+      <button id="signAminoBtn" disabled>cosmos_signAmino</button>
+      <button id="signDirectBtn" class="secondary" disabled>cosmos_signDirect (expect 5101)</button>
+    </div>
+    <label>signerAddress (auto-filled by getAccounts)</label>
+    <input id="signer" type="text" placeholder="bbn1..." />
+    <label>amino signDoc (StdSignDoc) — {SIGNER} is replaced with the address above</label>
+    <textarea id="signDoc"></textarea>
+  </div>
+
+  <div class="card">
+    <h2>Log</h2>
+    <div id="log"></div>
+  </div>
+</div>
+
+<script>
+  // Node-shim insurance for browser ESM builds of walletconnect deps.
+  window.global = window.global || window;
+  window.process = window.process || { env: {} };
+</script>
+<script type="module">
+import { SignClient } from "https://esm.sh/@walletconnect/sign-client@2?bundle";
+let QRCode = null;
+try { QRCode = (await import("https://esm.sh/qrcode@1?bundle")).default; } catch (e) { /* QR optional */ }
+
+const $ = (id) => document.getElementById(id);
+const logEl = $("log");
+const CHAIN = "cosmos:bbn-1";
+const DEFAULT_SIGNDOC = {
+  chain_id: "bbn-1",
+  account_number: "0",
+  sequence: "0",
+  fee: { amount: [{ denom: "ubbn", amount: "500" }], gas: "100000" },
+  msgs: [{
+    type: "cosmos-sdk/MsgSend",
+    value: { from_address: "{SIGNER}", to_address: "{SIGNER}", amount: [{ denom: "ubbn", amount: "1" }] }
+  }],
+  memo: "babylon wc amino test"
+};
+
+let client = null;
+let session = null;
+
+function log(msg, cls) {
+  const t = new Date().toLocaleTimeString();
+  const line = document.createElement("div");
+  if (cls) line.className = cls;
+  line.textContent = `[${t}] ` + (typeof msg === "string" ? msg : JSON.stringify(msg, null, 2));
+  logEl.appendChild(line);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+// restore projectId + prefill signDoc
+$("projectId").value = localStorage.getItem("wc_pid") || "";
+$("signDoc").value = JSON.stringify(DEFAULT_SIGNDOC, null, 2);
+
+function setConnected(on) {
+  $("disconnectBtn").disabled = !on;
+  $("getAccountsBtn").disabled = !on;
+  $("signAminoBtn").disabled = !on;
+  $("signDirectBtn").disabled = !on;
+}
+
+$("initBtn").onclick = async () => {
+  const projectId = $("projectId").value.trim();
+  if (!projectId) { log("Enter a projectId first.", "err"); return; }
+  localStorage.setItem("wc_pid", projectId);
+  $("initState").textContent = "initialising…";
+  try {
+    client = await SignClient.init({
+      projectId,
+      metadata: {
+        name: "Babylon WC Amino Tester",
+        description: "Test cosmos:bbn-1 over WalletConnect (amino only)",
+        url: window.location.origin,
+        icons: ["https://walletconnect.com/walletconnect-logo.png"],
+      },
+    });
+    client.on("session_delete", () => { session = null; setConnected(false); log("session_delete", "warn"); });
+    client.on("session_expire", () => { session = null; setConnected(false); log("session_expire", "warn"); });
+    $("initState").textContent = "ready";
+    $("initState").className = "ok";
+    $("connectBtn").disabled = false;
+    log("SignClient ready.", "ok");
+  } catch (e) {
+    $("initState").textContent = "init failed";
+    $("initState").className = "err";
+    log("init error: " + (e?.message || e), "err");
+  }
+};
+
+$("connectBtn").onclick = async () => {
+  if (!client) return;
+  try {
+    const optionalNamespaces = {
+      cosmos: { chains: [CHAIN], methods: ["cosmos_getAccounts", "cosmos_signAmino", "cosmos_signDirect"], events: [] },
+    };
+    let requiredNamespaces;
+    if ($("requireDirect").checked) {
+      requiredNamespaces = { cosmos: { chains: [CHAIN], methods: ["cosmos_signDirect"], events: [] } };
+      log("Requiring cosmos_signDirect — approval should FAIL (method not offered).", "warn");
+    }
+    const { uri, approval } = await client.connect({ requiredNamespaces, optionalNamespaces });
+    if (uri) {
+      $("uri").textContent = uri;
+      $("uri").className = "uri";
+      $("copyBtn").disabled = false;
+      $("copyBtn").onclick = () => navigator.clipboard.writeText(uri).then(() => log("URI copied.", "dim"));
+      if (QRCode) { try { $("qr").style.display = "block"; await QRCode.toCanvas($("qr"), uri, { width: 220 }); } catch {} }
+      log("Pairing URI generated — paste it into Ledger Live → WalletConnect.", "ok");
+    }
+    session = await approval();
+    setConnected(true);
+    log("Session approved. Namespaces:", "ok");
+    log(session.namespaces);
+    const accts = session.namespaces?.cosmos?.accounts || [];
+    if (accts[0]) { $("signer").value = accts[0].split(":")[2] || ""; }
+  } catch (e) {
+    log("connect/approval error: " + (e?.message || e), "err");
+  }
+};
+
+$("disconnectBtn").onclick = async () => {
+  if (!client || !session) return;
+  try {
+    await client.disconnect({ topic: session.topic, reason: { code: 6000, message: "user disconnected" } });
+    log("Disconnected.", "dim");
+  } catch (e) { log("disconnect error: " + (e?.message || e), "err"); }
+  session = null; setConnected(false);
+};
+
+async function request(method, params) {
+  if (!client || !session) { log("Not connected.", "err"); return; }
+  log(`→ ${method}`, "dim");
+  try {
+    const res = await client.request({ topic: session.topic, chainId: CHAIN, request: { method, params } });
+    log(`← ${method} OK:`, "ok");
+    log(res);
+    return res;
+  } catch (e) {
+    // JSON-RPC errors surface here (e.g. 5101 for signDirect)
+    log(`← ${method} rejected: code=${e?.code ?? "?"} ${e?.message || e}`, "err");
+  }
+}
+
+$("getAccountsBtn").onclick = async () => {
+  const res = await request("cosmos_getAccounts", {});
+  if (Array.isArray(res) && res[0]?.address) { $("signer").value = res[0].address; log("signerAddress filled from getAccounts.", "dim"); }
+};
+
+function buildSignDoc() {
+  const signer = $("signer").value.trim();
+  const raw = $("signDoc").value.replaceAll("{SIGNER}", signer);
+  return { signer, signDoc: JSON.parse(raw) };
+}
+
+$("signAminoBtn").onclick = async () => {
+  let signer, signDoc;
+  try { ({ signer, signDoc } = buildSignDoc()); }
+  catch (e) { log("signDoc is not valid JSON: " + e.message, "err"); return; }
+  if (!signer) { log("Set signerAddress (run getAccounts).", "err"); return; }
+  await request("cosmos_signAmino", { signerAddress: signer, signDoc });
+};
+
+$("signDirectBtn").onclick = async () => {
+  const signer = $("signer").value.trim();
+  // Dummy signDirect payload — we only want to prove it is rejected (5101).
+  await request("cosmos_signDirect", {
+    signerAddress: signer,
+    signDoc: { chainId: "bbn-1", accountNumber: "0", bodyBytes: "0a00", authInfoBytes: "0a00" },
+  });
+};
+
+log("Ready. 1) paste projectId + Init  2) Connect + paste URI into Ledger Live  3) fire requests.", "dim");
+</script>
+</body>
+</html>
